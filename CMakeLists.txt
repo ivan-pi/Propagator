@@ -1,8 +1,8 @@
-cmake_minimum_required(VERSION 3.13)
+cmake_minimum_required(VERSION 3.28)
 project(propagator LANGUAGES CXX)
 
 # ── User-tweakable options ──────────────────────────────────────
-set(CMAKE_CXX_STANDARD            17)
+set(CMAKE_CXX_STANDARD            20)
 set(CMAKE_CXX_STANDARD_REQUIRED   ON)
 set(CMAKE_CXX_EXTENSIONS          OFF)
 
@@ -11,9 +11,23 @@ if(NOT CMAKE_BUILD_TYPE)
     set(CMAKE_BUILD_TYPE Release CACHE STRING "" FORCE)
 endif()
 
+set(BLA_VENDOR "Apple")
+find_package(BLAS REQUIRED)
+
 # ── Source files ────────────────────────────────────────────────
 add_executable(propagate
     src/propagate.cpp      # main program (includes propagate.hpp)
+)
+target_link_libraries(propagate PRIVATE BLAS::BLAS)
+
+# ── Source files ────────────────────────────────────────────────
+add_executable(propagate_new
+    src/propagate_new.cpp      # main program (includes propagate.hpp)
+)
+target_link_libraries(propagate_new PRIVATE BLAS::BLAS)
+target_compile_options(propagate_new
+    PRIVATE
+        $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-Wall -Wextra -Wpedantic -g>
 )
 
 # Optimise and warn reasonably

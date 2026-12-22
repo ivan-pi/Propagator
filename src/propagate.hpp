@@ -40,20 +40,26 @@ std::vector<double>read_energies(const std::string& file, int& l_max_out, std::s
 }
 
 
-// Flat N×N dipole matrix
-std::vector<std::vector<double> > read_dipoles(const std::string& file, std::size_t N)
+// Flat N×N dipole matrix, returned column-major: D_ij = D[i + j*N]
+std::vector<double> read_dipoles(const std::string& file, std::size_t N)
 {
-    std::vector<std::vector<double> > D(N, std::vector<double>(N));
     std::ifstream din(file);
-    if(!din)throw std::runtime_error("Cannot open " + file);
+    if (!din) throw std::runtime_error("Cannot open " + file);
 
+    std::vector<double> D(N*N);
     for(std::size_t i = 0; i < N; ++i){
         for(std::size_t j = 0; j < N; ++j){
-            if( !(din >> D[i][j]) ){
+            if( !(din >> D[i + j*N]) ){
                 throw std::runtime_error("Not enough entries in " + file);
             }
         }
     }
+
+    double extra;
+    if (din >> extra) {
+        throw std::runtime_error("Too many entries in " + file);
+    }
+
     return D;
 }
 
@@ -95,34 +101,43 @@ namespace spectrum{
     void write_spectrum(const std::vector<double>& E,
                         std::size_t len_E, int l_max,
                         const std::vector<std::complex<double> >& C_final,
-                        double e_up, double step= 0.0025){
-        //1.Convert amplitudes → populations
+                        double e_up, double step = 0.0025)
+    {
         auto occ = populations_from_C(C_final, l_max, len_E);
+
         std::ofstream pout("spectrum.dat");
-        pout<<std::fixed << std::setprecision(15);
+        pout << std::scientific << std::setprecision(16);
 
-        for(double Es = step; Es < e_up; Es += step)
-        {
-            double P_tot     = 0.0;
-            std::array<double,5> P_l{};           // l = 0…4 (auto-zeroed)
+        pout << "# E[a.u.]  P_tot";
+        for (int l = 0; l < l_max; ++l) pout << "  P_l=" << l;
+        pout << '\n';
 
-            for(int l = 0; l < l_max; ++l)
-            {
-                for(std::size_t n = 0; n + 1 < len_E; ++n){
-                    const double En = E[l * len_E + n];
-                    if (En <= 0.0) continue;       // bound states → ignore
+        std::vector<double> P_l(l_max);
+        const long nE = static_cast<long>(e_up / step);
 
-                    const double dE = E[l * len_E + n + 1] - En;   // local spacing
-                    const double w  = occ[l][n]*K_Gaussian(Es - En, dE);
+        for (long i = 1; i <= nE; ++i) {
+            const double Es = i * step;                    // no accumulated rounding
+            double P_tot = 0.0;
+            std::fill(P_l.begin(), P_l.end(), 0.0);
 
-                    P_tot+= w;
-                    if(l < 5) P_l[l] += w;       // up to l = 4 for extra columns
+            for (int l = 0; l < l_max; ++l) {
+                const std::size_t base = l * len_E;
+                for (std::size_t n = 0; n < len_E; ++n) {
+                    const double En = E[base + n];
+                    if (En <= 0.0) continue;               // bound states
+
+                    // local spacing: forward difference, backward for the last state
+                    const double dE = (n + 1 < len_E) ? E[base + n + 1] - En
+                                                      : En - E[base + n - 1];
+                    const double w = occ[l][n] * K_Gaussian(Es - En, dE);
+                    P_tot  += w;
+                    P_l[l] += w;
                 }
             }
 
-            pout<<Es<<'\t'<<P_tot;
-            for(double val : P_l)pout<<'\t'<<val;
-            pout<< '\n';
+            pout << Es << '\t' << P_tot;
+            for (double v : P_l) pout << '\t' << v;
+            pout << '\n';
         }
     }
 } // namespace spectrum
