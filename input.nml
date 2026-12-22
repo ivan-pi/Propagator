@@ -1,0 +1,8 @@
+&INPUT_PARAMS
+  I_WPCM2 = 1.0E12
+  OMEGA   = 1.5
+  T_AU    = 2.0
+  DT      = 0.1
+  T0      = -3.0
+  TF      =  1.0
+/

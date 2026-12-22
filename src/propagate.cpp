@@ -28,10 +28,13 @@ double laser_pulse(double t_au,double I_Wpcm2, double T_au, double omega){
     return A0*std::exp(-x*x)*std::cos(omega*t_au);
 }
 
+static size_t n_htc_calls = 0;
+
 //–––––––– H·C
 std::vector<cxd> H_times_C(const std::vector<double>& E,
                 const std::vector<std::vector<double> >& D,const std::vector<cxd>& C,
                 double t,double I_Wpcm2,double T, double omega){
+
     const size_t N = E.size();
     std::vector<cxd> result(N, cxd{0.0, 0.0});
     double A = laser_pulse(t, I_Wpcm2, T, omega);
@@ -44,7 +47,133 @@ std::vector<cxd> H_times_C(const std::vector<double>& E,
             result[j] += Vjk * C[k];
         }
     }
+
+    n_htc_calls++;
+
     return result;
+}
+
+// result is returned by reference
+void H_times_C_v2(const std::vector<double>& E,
+                  const std::vector<std::vector<double> >& D,
+                  const std::vector<cxd>& C,
+                  std::vector<cxd>& result,
+                  double t,double I_Wpcm2,double T, double omega){
+
+    const size_t N = E.size();
+
+    std::fill(result.begin(),result.end(),cxd{0.0,0.0});
+
+    double A = laser_pulse(t, I_Wpcm2, T, omega);
+
+    for(size_t j = 0; j < N; ++j){
+        result[j] += C[j] * E[j]; // diagonal
+        for(size_t k = 0; k < N; ++k){
+            if(D[j][k] == 0.0) continue;
+            cxd Vjk = cxd{0.0, (E[j] - E[k]) * D[j][k] * A};
+            result[j] += Vjk * C[k];
+        }
+    }
+}
+
+
+template<typename T>
+class DMat {
+public:
+    DMat(int rows, int cols) :
+        n(rows), m(cols), data(n * m, T{}) {}  // Use T{} instead of 0.0
+
+    // Non-const element access
+    inline T& operator()(int i, int j) {
+        //assert(i >= 0 && i < n && j >= 0 && j < m);
+        //return data[j * n + i];  // column-major order
+        return data[i*n + j];
+    }
+
+    // Const element access
+    inline const T& operator()(int i, int j) const {
+        //assert(i >= 0 && i < n && j >= 0 && j < m);
+        //return data[j * n + i];
+        return data[i*n + j];
+    }
+
+    // Accessors
+    int rows() const { return n; }
+    int cols() const { return m; }
+
+    T* ptr() const { return const_cast<T*>(data.data()); }
+
+private:
+    int n, m;
+    std::vector<T> data;
+};
+
+
+void H_times_C_v3(const std::vector<double>& E,
+                  const DMat<double>& D,
+                  const std::vector<cxd>& C,
+                  std::vector<cxd>& result,
+                  double t,double I_Wpcm2,double T, double omega){
+
+    const size_t N = E.size();
+
+    std::fill(result.begin(),result.end(),cxd{0.0,0.0});
+
+    double A = laser_pulse(t, I_Wpcm2, T, omega);
+
+    for(size_t j = 0; j < N; ++j){
+        //result[j] += C[j] * E[j]; // diagonal
+        for(size_t k = 0; k < N; ++k){
+            
+            //if( D(j,k) == 0.0 ) continue;
+            //const cxd Vjk = cxd{0.0, (E[j] - E[k]) * D(j,k) * A};
+            
+            const cxd Vjk = cxd{0.0, D(j,k) * A};
+            
+            result[j] += Vjk * C[k];
+        }
+    }
+
+    #pragma omp simd
+    #pragma clang loop vectorize(enable)
+    for (size_t j = 0; j < N; ++j) {
+        result[j] += C[j]*E[j];
+    }
+}
+
+
+extern "C"
+void H_times_C_F90(
+    int n, const double E[], const double D[], double alpha, 
+    const double _Complex C[], double _Complex result[]);
+
+// Actually implemented in Fortran
+extern "C"
+void H_times_C_LRZ(
+    int n, const double E[], const double D[], double alpha, 
+    const double _Complex C[], double _Complex result[]);
+
+
+void H_times_C_v4(const std::vector<double>& E,
+                  const DMat<double>& D,
+                  const std::vector<cxd>& C,
+                  std::vector<cxd>& result,
+                  double t,double I_Wpcm2,double T, double omega){
+
+
+    const size_t N = E.size();
+
+    //std::fill(result.begin(),result.end(),cxd{0.0,0.0});
+
+    double A = laser_pulse(t, I_Wpcm2, T, omega);
+    double *d_ptr = const_cast<double *>(D.ptr());
+
+    H_times_C_LRZ(N,E.data(),d_ptr,A,
+        reinterpret_cast<const double _Complex *>(C.data()),
+        reinterpret_cast<double _Complex *>(result.data()));
+
+    n_htc_calls++;
+    
 }
 
 //–––––––– single Taylor step
@@ -62,7 +191,28 @@ std::vector<cxd> propagate_step(const std::vector<double>& E,
     cxd minus_i_dt{0.0, -dt};
     std::vector<cxd> Cnext = C;
 
+    const int N = D.size();
+
+#if USE_FORTRAN
+    std::vector<cxd> HtC(C.size()), HtC_t(C.size());
+    auto dmat = [&](){
+        DMat<double> dcopy(N,N);
+        for (int j = 0; j < N; j++) {
+            for (int k = 0; k < N; k++) {
+                dcopy(j,k) = D[j][k];
+                //dcopy(j,k) = (E[j] - E[k]) * D[j][k];
+            }
+        }
+        return dcopy;
+    }(); // IELF
+
+    //H_times_C_v2(E, D, C, HtC, t, I_Wpcm2, T, omega);
+    //H_times_C_v3(E, dmat, C, HtC, t, I_Wpcm2, T, omega);
+    H_times_C_v4(E, dmat, C, HtC, t, I_Wpcm2, T, omega);
+#else
     std::vector<cxd> HtC = H_times_C(E, D, C, t, I_Wpcm2, T, omega);
+#endif
+    
     std::vector<cxd> term(HtC.size(), cxd{0.0, 0.0});
     for(int k = 0; k < HtC.size(); k++){
         term[k] = minus_i_dt*HtC[k];
@@ -72,7 +222,13 @@ std::vector<cxd> propagate_step(const std::vector<double>& E,
     while(l2norm(term) > tol * l2norm(Cnext) && n < max_order)
     {
         for(int i = 0; i < Cnext.size(); ++i) Cnext[i] += term[i];
+#if USE_FORTRAN
+        //H_times_C_v2(E, D, term, HtC_t, t, I_Wpcm2, T, omega);
+        //H_times_C_v3(E, dmat, term, HtC_t, t, I_Wpcm2, T, omega);
+        H_times_C_v4(E, dmat, term, HtC_t, t, I_Wpcm2, T, omega);
+#else
         std::vector<cxd> HtC_t = H_times_C(E, D, term, t, I_Wpcm2, T, omega);
+#endif
         for(int k = 0; k < HtC_t.size(); k++){
             term[k] = ( minus_i_dt/double(n + 1) )*HtC_t[k];
         }
@@ -100,6 +256,8 @@ std::vector<cxd> run_propagation(const std::vector<double>& E,
     std::cout << std::fixed << std::setprecision(10);
     int step = 0;
     double t = t_start;
+
+//    while(step < 30){
     while(t < t_final){
         if(step % 100 == 0)
             std::cout<<"t = "<<t*au_time_fs<<" fs   |C|² = " <<l2norm(C)*l2norm(C)<<std::endl;
@@ -113,12 +271,17 @@ std::vector<cxd> run_propagation(const std::vector<double>& E,
         t += dt;
         ++step;
     }
+
     return C;
 }
 
 //–––––––––––––––––––– main
-int main(){
+int main() {
 
+#ifdef USE_FORTRAN
+    std::cout << "Using Fortran version of H_times_C\n";
+#endif
+    
     std::cout<<"1. initialization...\n";
 
     auto t_start = std::chrono::high_resolution_clock::now();
@@ -132,13 +295,16 @@ int main(){
     auto E = read_energies(eigen_file, l_max, len_E);
     auto D = read_dipoles(dipole_file, E.size());
 
+    std::cout << "N = " << len_E << '\n';
+
+
     //laser / propagation parameters
     const double I_Wpcm2 = 1.0e12;                     //intensity
     const double omega   = 1.5;                       //freq. (a.u.)
-    const double T_au    = 2.0/au_time_fs;           //3 fs
-    const double dt      = 0.1;                     //time step
-    const double t0      = -3.0 * T_au;            //start time
-    const double tf      = 3.0 * T_au;            //stop time
+    const double T_au    = 1.0/au_time_fs;           //3 fs
+    const double dt      = 0.2;                     //time step
+    const double t0      = -2.0 * T_au;            //start time
+    const double tf      =  2.0 * T_au;            //stop time
 
     auto t_end_ini = std::chrono::high_resolution_clock::now();
     std::chrono::duration<double> elapsed_ini = t_end_ini - t_start;
@@ -151,6 +317,9 @@ int main(){
     auto t_end_exe = std::chrono::high_resolution_clock::now();
     std::chrono::duration<double> elapsed_exe = t_end_exe - t_start_exe;
     std::cout<<"Execution took "<<elapsed_exe.count()/60.0<<" mins.\n";
+
+    std::cout << "N HTC calls = " << n_htc_calls << '\n';
+    std::cout << "N HTC calls per sec = " << n_htc_calls / elapsed_exe.count() << '\n';
 
     std::cout<<"3. post-processing...\n";
     //Write the spectrum
